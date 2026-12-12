@@ -1,0 +1,644 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>不屑咪：猫体堆积症</title>
+<style>
+  :root {
+    color-scheme: light;
+    --background: #eee7f7;
+    --panel: #fffaf2;
+    --border: #a993bd;
+    --text: #302a35;
+    --muted: #5e4d69;
+    --cell: min(6.2vw, 27px, max(12px, calc((100dvh - 195px) / 20)));
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    display: grid;
+    place-items: center;
+    background: var(--background);
+    color: var(--text);
+    font: 15px system-ui, sans-serif;
+  }
+  main { padding: 12px 8px; max-width: 100%; }
+  header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+  h1 { margin: 0; font-family: "Songti SC", "Noto Serif CJK SC", serif; font-size: 29px; line-height: 1; }
+  h1 small { display: block; margin-top: 5px; font: 12px system-ui, sans-serif; letter-spacing: .13em; color: var(--muted); }
+  .menu { display: flex; gap: 5px; }
+  .menu button { min-height: 44px; padding-inline: 8px; }
+  #verdict { margin: 0 10px; max-width: 15em; line-height: 1.5; font-size: 14px; }
+  #verdict:empty { display: none; }
+  .board { box-shadow: 3px 3px 0 #c5afd9; }
+  aside .stat { border: 1px solid #d7c7e5; }
+  #next { background: #eee4f6; border-radius: 4px; }
+
+  .layout { display: flex; gap: 8px; align-items: flex-start; }
+  .board { position: relative; }
+  canvas { display: block; }
+  #board { width: calc(10 * var(--cell)); height: calc(20 * var(--cell)); outline: 1px solid var(--border); }
+  aside { display: grid; gap: 9px; width: clamp(70px, 24vw, 96px); }
+  .stat { background: var(--panel); padding: 6px 8px; border-radius: 5px; }
+  .label { color: var(--muted); font-size: 12px; }
+  output { display: block; font-size: 17px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  #next { width: 100%; height: auto; aspect-ratio: 5 / 4; margin-top: 2px; }
+  #ended { position: absolute; inset: 0; background: #fffaf2ee; display: grid; place-content: center; justify-items: center; gap: 10px; text-align: center; }
+  #ended[hidden] { display: none; }
+  .controls { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; margin-top: 10px; }
+  button { background: var(--panel); border: 1px solid var(--border); color: inherit; border-radius: 6px; font: inherit; padding: 6px; touch-action: manipulation; cursor: pointer; }
+  button:active { background: #d5c2ea; }
+  .controls button { min-height: 46px; padding: 2px; touch-action: none; user-select: none; }
+  .controls span { display: block; font-size: 11px; color: var(--muted); }
+  p { margin: 8px 0 0; color: var(--muted); font-size: 11px; text-align: center; }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>不屑咪<small>猫体堆积症</small></h1><div class="menu"><button id="pause">暂停</button><button id="restart">重开</button></div></header>
+  <div class="layout">
+    <div class="board">
+      <canvas id="board" width="300" height="600" aria-label="10 列 20 行游戏区"></canvas>
+      <div id="ended" hidden><strong id="overlay-title" role="status"></strong><p id="verdict"></p><button id="retry">再玩一次</button></div>
+    </div>
+    <aside aria-label="游戏信息">
+      <div class="stat"><div class="label">分数</div><output id="score">0</output></div>
+      <div class="stat"><div class="label">最高分</div><output id="best">0</output></div>
+      <div class="stat"><div class="label">等级</div><output id="level">1</output></div>
+      <div class="stat"><div class="label">下一块</div><canvas id="next" width="80" height="64" aria-label="下一块预览"></canvas></div>
+    </aside>
+  </div>
+  <div class="controls" aria-label="触屏操作">
+    <button data-action="left">←<span>左移</span></button>
+    <button data-action="right">→<span>右移</span></button>
+    <button data-action="rotate">↻<span>旋转</span></button>
+    <button data-action="down">↓<span>加速</span></button>
+    <button data-action="drop">⇊<span>直落</span></button>
+  </div>
+  <p>方向键移动与旋转 · 空格直落 · P 暂停 · R 重开</p>
+</main>
+<script>
+'use strict';
+const columns = 10;
+const rows = 20;
+const shapes = [
+  ['0000', '1111', '0000', '0000'],
+  ['010', '010', '110'],
+  ['100', '100', '110'],
+  ['11', '11'],
+  ['011', '110', '000'],
+  ['111', '010', '000'],
+  ['110', '011', '000']
+].map(shape => shape.map(row => Array.from(row, Number)));
+const size = 30;
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+// Use the main connected silhouette so isolated alpha specks do not set the scale.
+function alphaBounds(image) {
+  const canvas = document.createElement('canvas');
+  const width = canvas.width = image.naturalWidth;
+  const height = canvas.height = image.naturalHeight;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(image, 0, 0);
+  let data;
+  try {
+    ({ data } = ctx.getImageData(0, 0, width, height));
+  } catch (error) {
+    // Local-file browsers may allow drawing images but forbid pixel reads.
+    if (error.name !== 'SecurityError') throw error;
+    return [0, 0, width, height];
+  }
+  const queue = new Int32Array(width * height);
+  let largest = 0;
+  let bounds = [0, 0, width, height];
+  for (let start = 0; start < queue.length; start++) {
+    if (data[start * 4 + 3] < 128) continue;
+    let left = width, top = height, right = 0, bottom = 0;
+    let count = 0;
+    function enqueue(pixel) {
+      if (data[pixel * 4 + 3] < 128) return;
+      data[pixel * 4 + 3] = 0;
+      queue[count++] = pixel;
+    }
+    enqueue(start);
+    for (let head = 0; head < count; head++) {
+      const pixel = queue[head];
+      const x = pixel % width;
+      const y = Math.floor(pixel / width);
+      left = Math.min(left, x);
+      right = Math.max(right, x);
+      top = Math.min(top, y);
+      bottom = Math.max(bottom, y);
+      if (x > 0) enqueue(pixel - 1);
+      if (x + 1 < width) enqueue(pixel + 1);
+      if (y > 0) enqueue(pixel - width);
+      if (y + 1 < height) enqueue(pixel + width);
+    }
+    if (count <= largest) continue;
+    largest = count;
+    const margin = Math.ceil(Math.min(width, height) * 0.012);
+    const x = Math.max(0, left - margin);
+    const y = Math.max(0, top - margin);
+    bounds = [x, y, Math.min(width, right + margin + 1) - x,
+      Math.min(height, bottom + margin + 1) - y];
+  }
+  return bounds;
+}
+
+function footprint(shape) {
+  const xs = [], ys = [];
+  cells(shape, (x, y) => { xs.push(x); ys.push(y); });
+  return {
+    left: Math.min(...xs), right: Math.max(...xs) + 1,
+    top: Math.min(...ys), bottom: Math.max(...ys) + 1
+  };
+}
+
+const catSources = [
+  "./cats/i.png",
+  "./cats/j.png",
+  "./cats/l.png",
+  "./cats/o.png",
+  "./cats/s.png",
+  "./cats/t.png",
+  "./cats/z.png",
+  "./cats/mini_1.png",
+  "./cats/mini_2.png",
+  "./cats/mini_3i.png",
+  "./cats/mini_3l.png"
+];
+const miniShapes = [
+  [[1]], [[1, 1], [0, 0]], [[1, 1, 1], [0, 0, 0], [0, 0, 0]], [[0, 1], [1, 1]]
+];
+const spriteShapes = shapes.concat(miniShapes);
+const sprites = [];
+const localCatBounds = {"i": [88, 124, 1987, 469], "j": [47, 367, 888, 971], "l": [31, 164, 931, 1215], "mini_1": [197, 218, 862, 829], "mini_2": [79, 143, 1646, 629], "mini_3i": [86, 89, 2028, 565], "mini_3l": [214, 21, 1173, 944], "o": [128, 133, 985, 1001], "s": [308, 29, 1173, 787], "t": [215, 43, 1103, 975], "z": [293, 29, 1173, 787]};
+const assetRevision = Date.now().toString(36);
+
+function loadCat(path, kind) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => {
+      try {
+        sprites[kind] = { image, footprint: footprint(spriteShapes[kind]), source: location.protocol === 'file:' ? localCatBounds[path.split('/').pop().replace('.png', '')] : alphaBounds(image) };
+        resolve();
+      } catch (error) {
+        reject(new Error('无法读取猫咪纹理 ' + path, { cause: error }));
+      }
+    };
+    image.onerror = () => reject(new Error('无法加载猫咪纹理 ' + path + '：文件不可读、缺失或 PNG 解码失败'));
+    image.src = location.protocol === 'file:' ? path : path + '?v=' + assetRevision;
+  }).catch(error => {
+    console.error(error);
+    throw error;
+  });
+}
+const get = id => document.getElementById(id);
+const board = get('board').getContext('2d');
+const preview = get('next').getContext('2d');
+const storageKey = 'falling-blocks-best';
+let best = 0;
+try { best = Number(localStorage.getItem(storageKey)) || 0; } catch {}
+let grid, bag, current, next, score, lines, level, ended, lastFall;
+let holdDelay, holdRepeat;
+let paused, clearEffect, impact;
+const duration = 350;
+let nextCatId = 0;
+
+function randomPiece() {
+  if (!bag.length) {
+    bag = shapes.map((_, index) => index);
+    for (let i = bag.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [bag[i], bag[j]] = [bag[j], bag[i]];
+    }
+  }
+  return bag.pop();
+}
+
+function cells(shape, visit) {
+  shape.forEach((row, y) => row.forEach((value, x) => {
+    if (value) visit(x, y);
+  }));
+}
+
+function fits(shape, x, y) {
+  return shape.every((row, dy) => row.every((value, dx) => {
+    if (!value) return true;
+    const col = x + dx;
+    const rowIndex = y + dy;
+    return col >= 0 && col < columns && rowIndex < rows &&
+      (rowIndex < 0 || grid[rowIndex][col] === 0);
+  }));
+}
+
+function spawn() {
+  const shape = shapes[next];
+  current = { id: ++nextCatId, shape, kind: next, x: Math.floor((columns - shape.length) / 2), y: 0, turn: 0 };
+  next = randomPiece();
+  lastFall = performance.now();
+  if (!fits(shape, current.x, current.y)) finish();
+}
+
+function finish() {
+  ended = true;
+  stopHold();
+  showOverlay('游戏结束', lines >= 10 ? '精神状态：井然有序地失控。' :
+    lines ? '精神状态：试图整理情绪，整理出了更多猫。' :
+      '精神状态：一切正常。猫拒绝签字。', '再玩一次');
+  get('pause').disabled = true;
+}
+
+function showOverlay(title, description, action) {
+  get('overlay-title').textContent = title;
+  get('verdict').textContent = description;
+  get('retry').textContent = action;
+  get('ended').hidden = false;
+}
+
+function togglePause() {
+  if (!current || ended) return;
+  paused = !paused;
+  stopHold();
+  get('pause').textContent = paused ? '继续' : '暂停';
+  if (paused) {
+    if (clearEffect) clearEffect.pausedAt = performance.now();
+    showOverlay('已暂停', '', '继续游戏');
+  } else {
+    if (clearEffect) {
+      clearEffect.at += performance.now() - clearEffect.pausedAt;
+      clearEffect.pausedAt = undefined;
+    }
+    get('ended').hidden = true;
+    lastFall = performance.now();
+  }
+}
+
+function updateScore(points) {
+  score += points;
+  if (score > best) {
+    best = score;
+    try { localStorage.setItem(storageKey, String(best)); } catch {}
+  }
+  get('score').value = score;
+  get('best').value = best;
+  get('level').value = level;
+}
+
+function lock() {
+  let aboveBoard = false;
+  impact = { piece: current, at: performance.now() };
+  cells(current.shape, (x, y) => {
+    const row = current.y + y;
+    if (row < 0) aboveBoard = true;
+    else grid[row][current.x + x] = { piece: current, x, y };
+  });
+  if (aboveBoard) {
+    finish();
+    return;
+  }
+  const affected = new Set();
+  const remaining = grid.filter(row => {
+    if (row.includes(0)) return true;
+    for (const cell of row) affected.add(cell.piece.id);
+    return false;
+  });
+  const cleared = rows - remaining.length;
+  if (cleared && !reducedMotion) {
+    clearEffect = { affected, remaining, cleared, at: performance.now(), reborn: null };
+    return;
+  }
+  completeClear(remaining, cleared, affected);
+  spawn();
+}
+
+function makeMini(component) {
+  const x = Math.min(...component.map(point => point.x));
+  const y = Math.min(...component.map(point => point.y));
+  const width = Math.max(...component.map(point => point.x)) - x + 1;
+  const height = Math.max(...component.map(point => point.y)) - y + 1;
+  const kind = component.length === 3 ? (width === 1 || height === 1 ? 9 : 10)
+    : 6 + component.length;
+  let shape = spriteShapes[kind];
+  for (let turn = 0; turn < 4; turn++) {
+    const box = footprint(shape);
+    if (component.every(point => shape[point.y - y + box.top]?.[point.x - x + box.left])) {
+      return { id: ++nextCatId, kind, shape, turn, x: x - box.left, y: y - box.top };
+    }
+    shape = shape.map((row, rowIndex) => row.map((_, column) =>
+      shape[shape.length - 1 - column][rowIndex]));
+  }
+}
+
+function regenerate(affected) {
+  const groups = new Map();
+  grid.forEach((row, y) => row.forEach((cell, x) => {
+    if (!cell || !affected.has(cell.piece.id)) return;
+    if (!groups.has(cell.piece.id)) groups.set(cell.piece.id, new Map());
+    groups.get(cell.piece.id).set(y * columns + x, { x, y });
+  }));
+  const reborn = new Set();
+  for (const pending of groups.values()) {
+    while (pending.size) {
+      const [key, first] = pending.entries().next().value;
+      pending.delete(key);
+      const component = [first];
+      for (let index = 0; index < component.length; index++) {
+        const { x, y } = component[index];
+        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const col = x + dx;
+          if (col < 0 || col >= columns) continue;
+          const neighbor = (y + dy) * columns + col;
+          if (!pending.has(neighbor)) continue;
+          component.push(pending.get(neighbor));
+          pending.delete(neighbor);
+        }
+      }
+      const piece = makeMini(component);
+      reborn.add(piece.id);
+      for (const { x, y } of component) {
+        grid[y][x] = { piece, x: x - piece.x, y: y - piece.y };
+      }
+    }
+  }
+  return reborn;
+}
+
+function completeClear(remaining, cleared, affected) {
+  while (remaining.length < rows) remaining.unshift(Array(columns).fill(0));
+  grid = remaining;
+  const points = [0, 100, 300, 500, 800][cleared] * level;
+  lines += cleared;
+  level = 1 + Math.floor(lines / 10);
+  updateScore(points);
+  return regenerate(affected);
+}
+
+function move(dx, dy) {
+  if (!fits(current.shape, current.x + dx, current.y + dy)) return false;
+  current.x += dx;
+  current.y += dy;
+  return true;
+}
+
+function rotate() {
+  if (current.kind === 3) return;
+  const shape = current.shape.map((row, y) => row.map((_, x) =>
+    current.shape[current.shape.length - 1 - x][y]));
+  for (const [dx, dy] of [[0, 0], [-1, 0], [1, 0], [-2, 0], [2, 0], [0, -1], [0, -2]]) {
+    if (!fits(shape, current.x + dx, current.y + dy)) continue;
+    current.shape = shape;
+    current.turn = (current.turn + 1) % 4;
+    current.x += dx;
+    current.y += dy;
+    return;
+  }
+}
+
+function setupCanvas(ctx, width, height) {
+  const rect = ctx.canvas.getBoundingClientRect();
+  const ratio = window.devicePixelRatio || 1;
+  const pixelsWide = Math.max(1, Math.round(rect.width * ratio));
+  const pixelsHigh = Math.max(1, Math.round(rect.height * ratio));
+  if (ctx.canvas.width !== pixelsWide) ctx.canvas.width = pixelsWide;
+  if (ctx.canvas.height !== pixelsHigh) ctx.canvas.height = pixelsHigh;
+  ctx.setTransform(pixelsWide / width, 0, 0, pixelsHigh / height, 0, 0);
+  ctx.imageSmoothingQuality = 'high';
+}
+
+function cat(ctx, piece, left, top, unit) {
+  const { image, source, footprint: box } = sprites[piece.kind];
+  if (!source) return;
+  const [, , width, height] = source;
+  // Limit the silhouette to a quarter-cell allowance on each side of its bounds.
+  const scale = unit * Math.min((box.right - box.left + .5) / width,
+    (box.bottom - box.top + .5) / height);
+  const pivot = piece.shape.length * unit / 2;
+  const angle = piece.turn * Math.PI / 2;
+  const centerX = (box.left + box.right) * unit / 2 - pivot;
+  const centerY = (box.top + box.bottom) * unit / 2 - pivot;
+  if (ctx === board) {
+    const rotatedX = left + pivot + centerX * Math.cos(angle) - centerY * Math.sin(angle);
+    const halfWidth = (piece.turn % 2 ? height : width) * scale / 2;
+    const fittedX = Math.min(columns * size - halfWidth, Math.max(halfWidth, rotatedX));
+    left += fittedX - rotatedX;
+  }
+  ctx.save();
+  ctx.translate(left + pivot, top + pivot);
+  ctx.rotate(angle);
+  ctx.drawImage(image, ...source,
+    centerX - width * scale / 2, centerY - height * scale / 2,
+    width * scale, height * scale);
+  ctx.restore();
+}
+
+function drawStack(now) {
+  const effect = clearEffect;
+  const age = effect ? Math.max(0, (effect.pausedAt ?? now) - effect.at) : 0;
+  const visible = new Set();
+  grid.forEach((row, y) => row.forEach(cell => {
+    if (!cell || visible.has(cell.piece.id)) return;
+    const { piece } = cell;
+    visible.add(piece.id);
+    const left = piece.x * size;
+    const top = (y - cell.y) * size;
+    let scaleX = 1, scaleY = 1, shift = 0, alpha = 1;
+    if (effect?.reborn?.has(piece.id)) {
+      if (age < 260) {
+        const progress = Math.min(1, (age - 180) / 80);
+        scaleX = scaleY = .62 + .38 * progress;
+        alpha = progress;
+      } else {
+        const progress = Math.min(1, (age - 260) / 90);
+        scaleX = scaleY = 1 + .12 * Math.sin(Math.PI * progress);
+      }
+    } else if (effect && !effect.reborn && effect.affected.has(piece.id)) {
+      if (age < 80) {
+        scaleY = 1 - .1 * age / 80;
+        scaleX = 1 + .04 * age / 80;
+      } else {
+        const progress = Math.min(1, (age - 80) / 100);
+        scaleX = 1.04 - .54 * progress;
+        scaleY = .9 - .63 * progress;
+        alpha = 1 - progress;
+      }
+    } else if (!effect && !reducedMotion && piece === impact?.piece) {
+      const progress = Math.min(1, (now - impact.at) / 180);
+      shift = .075 * size * Math.cos(progress * Math.PI * 2) * (1 - progress);
+    }
+    const box = footprint(piece.shape);
+    const centerX = left + (box.left + box.right) * size / 2;
+    const bottom = top + box.bottom * size;
+    board.save();
+    board.globalAlpha = alpha;
+    board.translate(centerX, bottom + shift);
+    board.scale(scaleX, scaleY);
+    board.translate(-centerX, -bottom);
+    cat(board, piece, left, top, size);
+    board.restore();
+  }));
+}
+
+function draw(now = performance.now()) {
+  setupCanvas(board, columns * size, rows * size);
+  setupCanvas(preview, 80, 64);
+  board.fillStyle = '#fffaf2';
+  board.fillRect(0, 0, columns * size, rows * size);
+  board.strokeStyle = '#eadfeb';
+  board.lineWidth = .7;
+  board.beginPath();
+  for (let x = 1; x < columns; x++) {
+    board.moveTo(x * size, 0);
+    board.lineTo(x * size, rows * size);
+  }
+  for (let y = 1; y < rows; y++) {
+    board.moveTo(0, y * size);
+    board.lineTo(columns * size, y * size);
+  }
+  board.stroke();
+  drawStack(now);
+  if (!ended && !clearEffect) {
+    let landing = current.y;
+    while (fits(current.shape, current.x, landing + 1)) landing++;
+    board.strokeStyle = '#9271ad';
+    board.setLineDash([3, 3]);
+    cells(current.shape, (x, y) => board.strokeRect((current.x + x) * size + 3, (landing + y) * size + 3, size - 6, size - 6));
+    board.setLineDash([]);
+    cat(board, current, current.x * size, current.y * size, size);
+  }
+  preview.clearRect(0, 0, 80, 64);
+  const shape = shapes[next];
+  const box = sprites[next].footprint;
+  const left = 40 - (box.left + box.right) * 8;
+  const top = 32 - (box.top + box.bottom) * 8;
+  cat(preview, { kind: next, turn: 0, shape }, left, top, 16);
+}
+
+function stopHold() {
+  clearTimeout(holdDelay);
+  clearInterval(holdRepeat);
+}
+
+function reset() {
+  if (sprites.filter(Boolean).length !== catSources.length) return;
+  stopHold();
+  grid = Array.from({ length: rows }, () => Array(columns).fill(0));
+  bag = [];
+  next = randomPiece();
+  score = lines = 0;
+  level = 1;
+  ended = paused = false;
+  clearEffect = impact = null;
+  get('pause').disabled = false;
+  get('pause').textContent = '暂停';
+  get('ended').hidden = true;
+  updateScore(0);
+  spawn();
+  draw();
+}
+
+function act(action) {
+  if (!current || ended || paused || clearEffect) return;
+  switch (action) {
+    case 'left': move(-1, 0); break;
+    case 'right': move(1, 0); break;
+    case 'rotate': rotate(); break;
+    case 'down':
+      lastFall = performance.now();
+      if (move(0, 1)) updateScore(1);
+      else lock();
+      break;
+    case 'drop': {
+      const start = current.y;
+      while (move(0, 1)) {}
+      updateScore((current.y - start) * 2);
+      lock();
+      break;
+    }
+  }
+  draw();
+}
+
+const keys = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'rotate', ArrowDown: 'down', ' ': 'drop' };
+document.addEventListener('keydown', event => {
+  if (event.altKey || event.ctrlKey || event.metaKey) return;
+  if (event.key.toLowerCase() === 'r' && !event.repeat) reset();
+  if (event.key.toLowerCase() === 'p' && !event.repeat) togglePause();
+  const action = keys[event.key];
+  if (!action || (event.key === ' ' && event.target instanceof HTMLButtonElement && event.target.matches(':focus-visible'))) return;
+  event.preventDefault();
+  if (!event.repeat || (action !== 'drop' && action !== 'rotate')) act(action);
+});
+document.querySelectorAll('[data-action]').forEach(button => {
+  const action = button.dataset.action;
+  button.addEventListener('pointerdown', event => {
+    if (!event.isPrimary || event.button !== 0 || ended || paused) return;
+    event.preventDefault();
+    button.setPointerCapture(event.pointerId);
+    stopHold();
+    act(action);
+    if (!ended && ['left', 'right', 'down'].includes(action)) {
+      holdDelay = setTimeout(() => {
+        act(action);
+        if (!ended) holdRepeat = setInterval(() => act(action), action === 'down' ? 45 : 85);
+      }, 160);
+    }
+  });
+  for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    button.addEventListener(event, stopHold);
+  }
+  button.addEventListener('click', event => {
+    if (event.detail === 0) act(action);
+  });
+});
+window.addEventListener('blur', stopHold);
+get('restart').addEventListener('click', reset);
+get('pause').addEventListener('click', togglePause);
+get('retry').addEventListener('click', () => {
+  if (paused) togglePause();
+  else if (!current) location.reload();
+  else reset();
+});
+function tick(now) {
+  if (!paused && !ended) {
+    if (clearEffect) {
+      const age = now - clearEffect.at;
+      if (age >= 180 && !clearEffect.reborn) {
+        const { remaining, cleared, affected } = clearEffect;
+        clearEffect.reborn = completeClear(remaining, cleared, affected);
+      }
+      if (age >= duration) {
+        clearEffect = impact = null;
+        spawn();
+      }
+      draw(now);
+    } else if (now - lastFall >= Math.max(85, 850 * 0.8 ** (level - 1))) {
+      lastFall = now;
+      if (!move(0, 1)) lock();
+      draw(now);
+    } else if (impact) {
+      if (now - impact.at >= 180) impact = null;
+      draw(now);
+    }
+  }
+  requestAnimationFrame(tick);
+}
+Promise.all(catSources.map(loadCat)).then(() => {
+  reset();
+  if (typeof ResizeObserver !== 'undefined') {
+    const canvasResize = new ResizeObserver(() => draw());
+    canvasResize.observe(board.canvas);
+    canvasResize.observe(preview.canvas);
+  } else {
+    window.addEventListener('resize', () => draw());
+  }
+  requestAnimationFrame(tick);
+}).catch(error => {
+  showOverlay('游戏加载失败', error.message || '请检查猫咪图片文件后重试。', '重新加载');
+  get('pause').disabled = true;
+  get('restart').disabled = true;
+});
+</script>
+</body>
+</html>
